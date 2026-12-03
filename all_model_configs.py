@@ -1,0 +1,1 @@
+from all_model_configs import MODEL_CONFIGS

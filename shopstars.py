@@ -1,55 +1,60 @@
+import asyncio
+import hashlib
 import logging
+import random
 from datetime import datetime
 import aiosqlite
-from aiogram import Router, F
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardButton,
-    PreCheckoutQuery,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-    LabeledPrice,
-)
+from aiogram import Bot, Dispatcher, Router, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, PreCheckoutQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-import random
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, LabeledPrice
 
 # ---------- КОНФИГ ----------
-ADMIN_ID = [8950790565, 7774684451]
+API_TOKEN = "9038149893:AAHIVloTXvisBXr_GD_61pG5BRHwLZGyPW8"
+ADMIN_ID = [8950790565, 7774684451, 8198455481]
 GIFT_OWNER_ID = 7774684451
 DB_PATH = "botdonate10.db"
 
+PAYMENT_DETAILS = {
+    "telcell": "Telcell ID / Հեռախոսահամար՝ +374 91 021120",
+    "card": "Քարտի համար՝4374 6901 0076 5120\nՍտացող՝ \"L.B.\"",
+}
+AMD_PRICES = {
+    "Թույլ": 1000,
+    "Միջին": 2000,
+    "VIP": 3000
+}
+STAR_RATE_AMD = 10  # 1 աստղ = 10 դրամ
+
 logging.basicConfig(level=logging.INFO)
 
-router = Router(name="shopstars_router")
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
+router = Router()
+dp.include_router(router)
 
 user_states = {}
 user_brands = {}
 user_deposits = {}
-
-fire_emoji = "5368324170671202286"
-star_emoji = "5951810621887484519"
-money_emoji = "5224257782013769471"
-dice_emoji = "5368361284419201529"
-cart_emoji = "5368297072938459416"
-check_emoji = "5368324170671202287"
-key_emoji = "5368348632158490520"
+user_pending_cfg = {}   # {user_id: {"service_name": str, "status_level": str}}
+user_receipt_ctx = {}   # {user_id: {...}}
+pending_receipts = {}   # {receipt_id: {...}}
 
 nazad = "5314444424418192113"
-about = fire_emoji
-spisok = cart_emoji
-patm = check_emoji
-b = money_emoji
-pop = star_emoji
-prov = check_emoji
-buy = cart_emoji
-nastr = key_emoji
+about = "5334544901428229844"
+spisok = "5366574705937499149"
+patm = "5262838597060422237"
+b = "5224257782013769471"
+pop = "6278323815369937397"
+prov = "5438532996036571707"
+buy = "5321344937919260235"
+nastr = "6084468095643027253"
 shop = "6298804341151107148"
-donat = "5274196053959147660"
+donat = "5471952986970267163"
 roz = "5449800250032143374"
 chroz = "5443038326535759644"
 otziv = "5467538555158943525"
-hast = check_emoji
+hast = "5206607081334906820"
 chex = "5210952531676504517"
 
 # ---------- СПИСОК БРЕНДОВ ----------
@@ -137,9 +142,13 @@ MODELS = {
         "Honor 80 Pro", "Honor 80", "Honor 70 Pro", "Honor 70",
         "Honor X50", "Honor X40", "Honor X30", "Honor Play 40",
         "Honor Play 30"
+    ],
+    "Tecno": [
+        "Tecno Phantom V Fold", "Tecno Phantom X2 Pro", "Tecno Camon 30 Premier",
+        "Tecno Camon 20 Pro", "Tecno Pova 6 Pro", "Tecno Pova 5 Pro",
+        "Tecno Spark 20 Pro+", "Tecno Spark 20", "Tecno Spark 10 Pro", "Tecno Pop 8"
     ]
 }
-
 
 # ---------- БАЗА ДАННЫХ ----------
 async def init_db():
@@ -147,19 +156,22 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
             username TEXT,
-            balance INTEGER DEFAULT 0
+            balance INTEGER DEFAULT 0,
+            card_balance INTEGER DEFAULT 0,
+            telcell_balance INTEGER DEFAULT 0
         )""")
+        async with db.execute("PRAGMA table_info(users)") as cur:
+            cols = [row[1] for row in await cur.fetchall()]
+        if "card_balance" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN card_balance INTEGER DEFAULT 0")
+        if "telcell_balance" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN telcell_balance INTEGER DEFAULT 0")
+
         await db.execute("""CREATE TABLE IF NOT EXISTS processed_gifts (
             gift_key TEXT PRIMARY KEY,
             user_id INTEGER,
             stars INTEGER,
             created_at TEXT
-        )""")
-        await db.execute("""CREATE TABLE IF NOT EXISTS processed_payments (
-            payment_charge_id TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL,
-            stars INTEGER NOT NULL,
-            created_at TEXT NOT NULL
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS balance_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,23 +192,117 @@ async def init_db():
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS services (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
+            name TEXT UNIQUE,
             price INTEGER,
             service_status TEXT DEFAULT 'Թույլ'
         )""")
         await db.commit()
 
-
 # ---------- УТИЛИТЫ ----------
+async def safe_answer(callback: CallbackQuery, text: str | None = None, show_alert: bool = False):
+    try:
+        await callback.answer(text=text, show_alert=show_alert)
+    except Exception:
+        pass
+
+def _model_seed(service_name: str, status_level: str) -> int:
+    key = f"{service_name.strip().lower()}::{status_level.strip().lower()}".encode("utf-8")
+    digest = hashlib.md5(key).hexdigest()
+    return int(digest[:8], 16)
+
+def _pick_in_range(seed: int, salt: int, low: int, high: int) -> int:
+    if high <= low:
+        return low
+    mixed = (seed ^ (salt * 2654435761)) & 0xFFFFFFFF
+    return low + (mixed % (high - low + 1))
+
+def _calc_model_offset(service_name: str) -> int:
+    clean = service_name.strip().lower()
+    char_sum = sum(ord(ch) * (idx + 1) for idx, ch in enumerate(clean))
+    # Հստակ թվաբանական կշիռ (-10-ից +10)՝ առանց random-ի և hash-ի
+    return (char_sum % 21) - 10
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+def generate_config_text(service_name: str, status_level: str, footer_note: str) -> str:
+    offset = _calc_model_offset(service_name)
+
+    tier_base = {
+        "Թույլ": {
+            "abzor": 148,
+            "kolim": 142,
+            "x2": 138,
+            "x4": 132,
+            "sniper": 115,
+            "achq": 144,
+            "knopka": 45,
+            "dpi": 460,
+        },
+        "Միջին": {
+            "abzor": 172,
+            "kolim": 166,
+            "x2": 162,
+            "x4": 156,
+            "sniper": 138,
+            "achq": 168,
+            "knopka": 52,
+            "dpi": 560,
+        },
+        "VIP": {
+            "abzor": 192,
+            "kolim": 186,
+            "x2": 182,
+            "x4": 176,
+            "sniper": 158,
+            "achq": 190,
+            "knopka": 58,
+            "dpi": 660,
+        },
+    }
+
+    base = tier_base.get(status_level, tier_base["Թույլ"])
+
+    abzor = _clamp(base["abzor"] + offset, 100, 200)
+    kolim = _clamp(base["kolim"] + offset, 100, 200)
+    x2 = _clamp(base["x2"] + (offset // 2), 100, 200)
+    x4 = _clamp(base["x4"] + (offset // 2), 100, 200)
+    sniper = _clamp(base["sniper"] + (offset // 2), 100, 200)
+    achq = _clamp(base["achq"] + offset, 100, 200)
+    knopka = _clamp(base["knopka"] + (offset // 3), 37, 62)
+
+    is_iphone = "iphone" in service_name.lower()
+    dpi = None if is_iphone else _clamp(base["dpi"] + (offset * 5), 400, 720)
+
+    return (
+        f"<tg-emoji emoji-id='5325903646272002998'>📱</tg-emoji> {service_name}\n"
+        f"Նաստր: {status_level}\n\n"
+        f"Обзор: {abzor}\n"
+        f"Коллиматор: {kolim}\n"
+        f"2x Прицел: {x2}\n"
+        f"4x Прицел: {x4}\n"
+        f"Снайперский Прицел: {sniper}\n"
+        f"Свободный Обзор: {achq}\n\n"
+        f"Кнопка: {knopka}\n"
+        f"DPI: {dpi if dpi is not None else 'iPhone (չկա dpi)'}\n\n"
+        f"{footer_note}"
+    )
+
+def format_user_balance_text(stars_balance: int, card_amd: int, telcell_amd: int) -> str:
+    return (
+        f"<tg-emoji emoji-id='5224257782013769471'>💰</tg-emoji> <b>Ձեր բալանսը`</b>\n"
+        f"Քարտ՝ {card_amd} դրամ\n"
+        f"Telcell՝ {telcell_amd} դրամ\n"
+        f"Աստղեր՝ {stars_balance} <tg-emoji emoji-id='5954135079662916434'>⭐️</tg-emoji>"
+    )
+
 def gift_key(g: dict) -> str:
     sender = (g.get("sender_user") or {}).get("id", 0)
     gift_id = (g.get("gift") or {}).get("id", "")
     return f"{sender}:{gift_id}:{g.get('send_date', 0)}"
 
-
-async def collect_owner_gifts() -> list[dict]:
-    raise NotImplementedError("Նվերներով ավտոմատ լիցքավորումը դեռ միացված չէ։")
-
+async def collect_owner_gifts() -> list:
+    return []
 
 async def check_gift_donation(user_id: int) -> dict:
     res = {"credited": 0, "stars": 0, "unique": 0}
@@ -229,21 +335,17 @@ async def check_gift_donation(user_id: int) -> dict:
             res["stars"] += stars
     return res
 
-
 def channels_kb():
     return ReplyKeyboardMarkup(
         resize_keyboard=True,
         keyboard=[
             [KeyboardButton(text="Ալիք` Aleksanyan FF Shop", style="primary", icon_custom_emoji_id=shop),
              KeyboardButton(text="Ալիք` Aleksanyan DONAT", style="primary", icon_custom_emoji_id=donat)],
-
             [KeyboardButton(text="Ալիք` Aleksanyan Розыгрыш", style="primary", icon_custom_emoji_id=roz),
              KeyboardButton(text="Չատ` Чат Aleksanyan FF Shop", style="primary", icon_custom_emoji_id=chroz)],
-
             [KeyboardButton(text="Ալիք` отзывы Aleksanyan FF SHOP", style="primary", icon_custom_emoji_id=otziv)]
         ]
     )
-
 
 # ---------- ЛОГИКА ПОКУПКИ ----------
 async def try_purchase_service(user_id: int, service_name: str, service_status: str = "Թույլ") -> dict:
@@ -251,19 +353,13 @@ async def try_purchase_service(user_id: int, service_name: str, service_status: 
     price = status_prices.get(service_status, 150)
 
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("BEGIN IMMEDIATE")
+        await db.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)", (user_id,))
         async with db.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)) as cur:
             row = await cur.fetchone()
         balance = row[0] if row else 0
 
         if balance >= price:
-            result = await db.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                (price, user_id, price)
-            )
-            if result.rowcount != 1:
-                await db.rollback()
-                return {"status": "pending", "needed": price, "status_level": service_status}
+            await db.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (price, user_id))
             await db.execute(
                 "INSERT INTO purchases (user_id, service_name, stars_spent, status, service_status, created_at) VALUES (?,?,?,?,?,?)",
                 (user_id, service_name, price, "Հաջողված", service_status, datetime.now().isoformat())
@@ -271,9 +367,7 @@ async def try_purchase_service(user_id: int, service_name: str, service_status: 
             await db.commit()
             return {"status": "success", "service": service_name, "status_level": service_status}
         else:
-            await db.rollback()
             return {"status": "pending", "needed": price - balance, "status_level": service_status}
-
 
 async def add_all_services():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -281,13 +375,10 @@ async def add_all_services():
             for model in models:
                 service_name = f"{brand} {model}"
                 await db.execute(
-                    "INSERT INTO services (name, price) "
-                    "SELECT ?, 150 WHERE NOT EXISTS "
-                    "(SELECT 1 FROM services WHERE name = ?)",
-                    (service_name, service_name)
+                    "INSERT OR IGNORE INTO services (name, price) VALUES (?, ?)",
+                    (service_name, 150)
                 )
         await db.commit()
-
 
 # ---------- МЕНЮ ----------
 def main_menu_kb():
@@ -302,23 +393,21 @@ def main_menu_kb():
     kb.row(InlineKeyboardButton(text="Մեր մասին", callback_data="about", style="primary", icon_custom_emoji_id=about))
     return kb.as_markup()
 
-
 @router.message(F.text == "/start")
 async def start_cmd(message: Message):
+    clean_username = message.from_user.username.lower() if message.from_user.username else None
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?,?)",
-                         (message.from_user.id, message.from_user.username))
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, username) VALUES (?,?)",
+            (message.from_user.id, clean_username)
+        )
+        if clean_username:
+            await db.execute(
+                "UPDATE users SET username = ? WHERE user_id = ?",
+                (clean_username, message.from_user.id)
+            )
         await db.commit()
-    await message.answer(
-        "<tg-emoji emoji-id='5217822164362739968'>👑</tg-emoji> Բարի գալուստ, ընտրի՜ր։",
-        reply_markup=main_menu_kb(),
-        parse_mode="HTML"
-    )
-    await message.answer(
-        "Բաժանորդագրվելու համար ընտրեք ալիքը՝",
-        reply_markup=channels_kb()
-    )
-
+    await message.answer("<tg-emoji emoji-id='5217822164362739968'>👑</tg-emoji> Բարի գալուստ, ընտրի՜ր։", reply_markup=main_menu_kb(), parse_mode="html")
 
 # ---------- КОМАНДА /addb ----------
 @router.message(F.text.startswith("/addb"))
@@ -349,58 +438,96 @@ async def add_balance_cmd(message: Message):
 
     await message.answer(f"✅ {user_id} + {amount}:")
 
+# ---------- КОМАНДА /addstars @username|id amount ----------
+@router.message(F.text.startswith("/addstars"))
+async def add_stars_cmd(message: Message):
+    if message.from_user.id not in ADMIN_ID:
+        await message.answer("⛔️ Չկա իրավունք։")
+        return
 
+    parts = message.text.split()
+    if len(parts) != 3:
+        await message.answer("⚠️ Օրինակ՝ /addstars @Edo_Hakobyan 100 կամ /addstars 7774684451 100")
+        return
+
+    target_raw, amount_raw = parts[1].strip(), parts[2].strip()
+    try:
+        amount = int(amount_raw)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❗ Քանակը պետք է լինի դրական ամբողջ թիվ, օրինակ՝ 100։")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        if target_raw.isdigit():
+            target_user_id = int(target_raw)
+            async with db.execute("SELECT user_id, username FROM users WHERE user_id = ?", (target_user_id,)) as cur:
+                row = await cur.fetchone()
+            if not row:
+                await db.execute(
+                    "INSERT INTO users (user_id, username, balance) VALUES (?, NULL, 0)",
+                    (target_user_id,)
+                )
+        else:
+            clean_username = target_raw.lstrip("@").lower()
+            if not clean_username:
+                await message.answer("❗ Սխալ @username կամ ID։")
+                return
+            async with db.execute("SELECT user_id FROM users WHERE LOWER(username) = ?", (clean_username,)) as cur:
+                row = await cur.fetchone()
+            if not row:
+                await message.answer(f"❗ @{clean_username} օգտատերը բազայում չի գտնվել (պետք է բոտում /start արած լինի կամ օգտագործվի ID-ն)։")
+                return
+            target_user_id = row[0]
+
+        await db.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+            (amount, target_user_id)
+        )
+        await db.execute(
+            "INSERT INTO balance_history (user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
+            (target_user_id, "Ադմինի լիցքավորում", amount, f"Admin {message.from_user.id}", datetime.now().isoformat())
+        )
+        await db.commit()
+
+    await message.answer(f"✅ {target_raw} (ID: {target_user_id}) օգտատիրոջ բալանսին ավելացավ +{amount} ⭐️")
+
+# ---------- ТЕСТОВАЯ КОМАНДА /teststars ----------
 @router.message(F.text.startswith("/teststars"))
 async def test_stars_cmd(message: Message):
     if message.from_user.id not in ADMIN_ID:
         await message.answer("⛔️ Չկա իրավունք։")
         return
 
-    try:
-        parts = message.text.split(maxsplit=1)
-        amount = int(parts[1].strip()) if len(parts) == 2 else 100
-        if amount <= 0:
-            raise ValueError
-    except (ValueError, IndexError):
-        await message.answer("⚠️ Օրինակ` /teststars 100")
-        return
+    parts = message.text.split()
+    amount = 500
+    if len(parts) > 1:
+        try:
+            amount = int(parts[1])
+            if amount <= 0:
+                raise ValueError
+        except ValueError:
+            await message.answer("❗ Գրեք դրական թիվ, օրինակ՝ /teststars 500")
+            return
 
+    user_id = message.from_user.id
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
-            (message.from_user.id, message.from_user.username)
+            "INSERT OR IGNORE INTO users (user_id, username, balance) VALUES (?, ?, 0)",
+            (user_id, message.from_user.username.lower() if message.from_user.username else None)
         )
         await db.execute(
             "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (amount, message.from_user.id)
+            (amount, user_id)
         )
         await db.execute(
-            "INSERT INTO balance_history "
-            "(user_id, tx_type, amount, partner_desc, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                message.from_user.id,
-                "Թեստային լիցքավորում",
-                amount,
-                f"{amount} ⭐️",
-                datetime.now().isoformat()
-            )
+            "INSERT INTO balance_history (user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
+            (user_id, "Փորձնական աստղեր", amount, "Test", datetime.now().isoformat())
         )
-        async with db.execute(
-            "SELECT balance FROM users WHERE user_id = ?",
-            (message.from_user.id,)
-        ) as cur:
-            row = await cur.fetchone()
         await db.commit()
 
-    balance = row[0] if row else amount
-    await message.answer(
-        f"🧪 Թեստային լիցքավորում` +{amount} "
-        f"<tg-emoji emoji-id='{star_emoji}'>⭐️</tg-emoji>\n"
-        f"Ընթացիկ բալանս` {balance}",
-        parse_mode="HTML"
-    )
-
+    await message.answer(f"✅ Փորձնական բալանսին ավելացավ +{amount} ⭐️")
 
 # ---------- ABOUT ----------
 @router.callback_query(F.data == "about")
@@ -410,8 +537,7 @@ async def about_info(callback: CallbackQuery):
         reply_markup=channels_kb(),
         parse_mode="html"
     )
-    await callback.answer()
-
+    await safe_answer(callback)
 
 # ---------- КАНАЛЫ ----------
 channel_map = {
@@ -437,7 +563,6 @@ channel_map = {
     }
 }
 
-
 @router.message(F.text.in_(channel_map.keys()))
 async def channel_info(message: Message):
     data = channel_map.get(message.text)
@@ -446,13 +571,7 @@ async def channel_info(message: Message):
         return
 
     kb = InlineKeyboardBuilder()
-    kb.row(
-        InlineKeyboardButton(
-            text="Տեսնել",
-            url=data["url"],
-            style="success"
-        )
-    )
+    kb.row(InlineKeyboardButton(text="Տեսնել", url=data["url"], style="success"))
     kb.row(
         InlineKeyboardButton(
             text="Հետ",
@@ -462,11 +581,7 @@ async def channel_info(message: Message):
         )
     )
 
-    await message.answer_photo(
-        photo=data["photo"],
-        reply_markup=kb.as_markup()
-    )
-
+    await message.answer_photo(photo=data["photo"], reply_markup=kb.as_markup())
 
 # ---------- ИСТОРИЯ ----------
 @router.callback_query(F.data == "history_menu")
@@ -478,8 +593,7 @@ async def history_menu(callback: CallbackQuery):
     )
     kb.row(InlineKeyboardButton(text="Հետ", callback_data="main_menu", style="primary", icon_custom_emoji_id=nazad))
     await callback.message.edit_text("Պատմություն", reply_markup=kb.as_markup())
-    await callback.answer()
-
+    await safe_answer(callback)
 
 @router.callback_query(F.data == "history_deposits")
 async def history_deposits(callback: CallbackQuery):
@@ -496,8 +610,7 @@ async def history_deposits(callback: CallbackQuery):
         for tx_type, amount, desc, created_at in history:
             lines.append(f"{created_at} | {tx_type} | +{amount} | {desc}")
         await callback.message.edit_text("\n".join(lines), parse_mode="HTML")
-    await callback.answer()
-
+    await safe_answer(callback)
 
 @router.callback_query(F.data == "history_purchases")
 async def history_purchases(callback: CallbackQuery):
@@ -521,8 +634,7 @@ async def history_purchases(callback: CallbackQuery):
             lines.append(f"{formatted_date} | {name} | -{spent} | {service_status} | {status}")
         await callback.message.edit_text("\n".join(lines), parse_mode="HTML")
 
-    await callback.answer()
-
+    await safe_answer(callback)
 
 # ---------- ДОНАТ ПОДАРКОМ ----------
 @router.callback_query(F.data == "donate_gift")
@@ -531,21 +643,25 @@ async def donate_gift_menu(callback: CallbackQuery):
     kb.row(InlineKeyboardButton(text="Ես ուղարկել եմ", callback_data="gift_check"))
     kb.row(InlineKeyboardButton(text="Հետ", callback_data="main_menu", style="primary", icon_custom_emoji_id=nazad))
     await callback.message.edit_text(
-        f"<tg-emoji emoji-id='5951810621887484519'>⭐️</tg-emoji> Դոնատ նվերով\n\n"
+        f"<tg-emoji emoji-id='5954135079662916434'>⭐️</tg-emoji> Դոնատ նվերով\n\n"
         f"1. Ուղարկիր նվեր <a href='tg://user?id={GIFT_OWNER_ID}'>վաճառողին</a>.\n"
         f"2. Սեղմիր «Ես ուղարկել եմ»:",
         reply_markup=kb.as_markup(), parse_mode="HTML"
     )
-    await callback.answer()
-
+    await safe_answer(callback)
 
 # ---------- ПРОВЕРКА БАЛАНСА ----------
 @router.callback_query(F.data == "check_balance")
 async def check_balance(callback: CallbackQuery):
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT balance FROM users WHERE user_id = ?", (callback.from_user.id,)) as cur:
+        async with db.execute(
+            "SELECT balance, card_balance, telcell_balance FROM users WHERE user_id = ?",
+            (callback.from_user.id,)
+        ) as cur:
             row = await cur.fetchone()
-    balance = row[0] if row else 0
+    stars_balance = row[0] if row else 0
+    card_amd = row[1] if row and row[1] is not None else 0
+    telcell_amd = row[2] if row and row[2] is not None else 0
 
     kb = InlineKeyboardBuilder()
     kb.row(
@@ -563,36 +679,28 @@ async def check_balance(callback: CallbackQuery):
         )
     )
     await callback.message.edit_text(
-        f"<tg-emoji emoji-id='5224257782013769471'>💰</tg-emoji> Ձեր բալանսը` {balance} <tg-emoji emoji-id='5951810621887484519'>⭐️</tg-emoji>",
+        format_user_balance_text(stars_balance, card_amd, telcell_amd),
         reply_markup=kb.as_markup(),
         parse_mode="html"
     )
-    await callback.answer()
-
+    await safe_answer(callback)
 
 @router.callback_query(F.data == "gift_check")
 async def gift_check_cb(callback: CallbackQuery):
     wait = await callback.message.edit_text("🔎 Նվերների ստուգում...")
-    try:
-        res = await check_gift_donation(callback.from_user.id)
-    except NotImplementedError as exc:
-        logging.warning("Gift deposit check is unavailable: %s", exc)
-        await wait.edit_text(f"❗ {exc}")
-        await callback.answer()
-        return
+    res = await check_gift_donation(callback.from_user.id)
     if "error" in res:
         await wait.edit_text(f"❗️ Խնդիր` {res['error']}")
-        await callback.answer()
+        await safe_answer(callback)
         return
     if res["credited"] == 0:
         await wait.edit_text("❗️ Նոր նվերներ չի գտնվել։")
     else:
         await wait.edit_text(
-            f"Գտնվեց {res['stars']} <tg-emoji emoji-id='{star_emoji}'>⭐️</tg-emoji>!\nԲալանսը լիցքավորվեց։",
+            f"Գտնվեց {res['stars']} <tg-emoji emoji-id='5954135079662916434'>⭐️</tg-emoji>!\nԲալանսը լիցքավորվեց։",
             parse_mode="HTML"
         )
-    await callback.answer()
-
+    await safe_answer(callback)
 
 # ---------- МЕНЮ ПОКУПОК ----------
 @router.callback_query(F.data == "buy_service")
@@ -600,52 +708,52 @@ async def buy_service_menu(callback: CallbackQuery):
     kb = InlineKeyboardBuilder()
     for brand in BRANDS:
         kb.button(text=brand, callback_data=f"brand_{brand}", style="danger")
-
     kb.adjust(3)
     kb.row(InlineKeyboardButton(text="Հետ", callback_data="main_menu", style="primary", icon_custom_emoji_id=nazad))
 
     await callback.message.edit_text(
-        "<tg-emoji emoji-id='5276323870951886980'>📱</tg-emoji> Ընտրիր բրենդը:",
+        "<tg-emoji emoji-id='5325903646272002998'>📱</tg-emoji> Ընտրիր բրենդը:",
         reply_markup=kb.as_markup(),
-        parse_mode="HTML"
+        parse_mode="html"
     )
-    await callback.answer()
+    await safe_answer(callback)
 
+def build_model_confirm_kb(status_level: str):
+    amd_price = AMD_PRICES.get(status_level, 1000)
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="Ստուգել բալանս", callback_data="check_balance", style="danger", icon_custom_emoji_id=prov),
+        InlineKeyboardButton(text="Գնել (⭐️)", callback_data="buy_cfg", style="success", icon_custom_emoji_id=buy)
+    )
+    kb.row(
+        InlineKeyboardButton(text=f"💳 Telcell / Քարտ ({amd_price} դր.)", callback_data="pay_direct_menu", style="success")
+    )
+    kb.row(
+        InlineKeyboardButton(text=f"Նաստր: {status_level}", callback_data="chg_st", style="danger", icon_custom_emoji_id=nastr)
+    )
+    kb.row(
+        InlineKeyboardButton(text="Հետ", callback_data="buy_service", style="primary", icon_custom_emoji_id=nazad)
+    )
+    return kb.as_markup()
 
-@router.callback_query(F.data.startswith("status_"))
+@router.callback_query(F.data == "chg_st")
 async def change_model_status(callback: CallbackQuery):
-    service_name = callback.data.replace("status_", "")
+    pending = user_pending_cfg.get(callback.from_user.id)
+    if not pending:
+        await safe_answer(callback, "❗ Նախ ընտրեք մոդելը։", show_alert=True)
+        return
 
-    kb = callback.message.reply_markup.inline_keyboard
-    current_status = "Թույլ"
-    for row in kb:
-        for btn in row:
-            if btn.callback_data == f"status_{service_name}":
-                if "Թույլ" in btn.text:
-                    current_status = "Թույլ"
-                elif "Միջին" in btn.text:
-                    current_status = "Միջին"
-                elif "VIP" in btn.text:
-                    current_status = "VIP"
+    current_status = pending.get("status_level", "Թույլ")
+    next_status = {"Թույլ": "Միջին", "Միջին": "VIP", "VIP": "Թույլ"}.get(current_status, "Թույլ")
+    pending["status_level"] = next_status
 
-    next_status = {"Թույլ": "Միջին", "Միջին": "VIP", "VIP": "Թույլ"}[current_status]
-
-    for row in kb:
-        for btn in row:
-            if btn.callback_data == f"status_{service_name}":
-                btn.text = f"Նաստր: {next_status}"
-
-    await callback.message.edit_reply_markup(reply_markup=callback.message.reply_markup)
-    await callback.answer(f"Նաստր {service_name} փոխվեց՝ {next_status}")
-
+    await callback.message.edit_reply_markup(reply_markup=build_model_confirm_kb(next_status))
+    await safe_answer(callback, f"Նաստր {pending['service_name']} փոխվեց՝ {next_status}")
 
 # ---------- ВЫБОР БРЕНДА ----------
 @router.callback_query(F.data.startswith("brand_"))
 async def brand_selected(callback: CallbackQuery):
     brand = callback.data.replace("brand_", "")
-    if brand not in MODELS:
-        await callback.answer("❗ Անհայտ բրենդ։", show_alert=True)
-        return
     user_brands[callback.from_user.id] = brand
     user_states[callback.from_user.id] = "await_model"
 
@@ -653,55 +761,186 @@ async def brand_selected(callback: CallbackQuery):
     kb.row(InlineKeyboardButton(text="Հետ", callback_data="buy_service", style="primary", icon_custom_emoji_id=nazad))
 
     await callback.message.edit_text(
-        f"<tg-emoji emoji-id='5276323870951886980'>📱</tg-emoji> Դուք ընտրեցիք {brand}։\n\n<tg-emoji emoji-id='5402594127042847701'>💬</tg-emoji> Գրեք ձեր մոդելը`",
+        f"<tg-emoji emoji-id='5325903646272002998'>📱</tg-emoji> Դուք ընտրեցիք {brand}։\n\n<tg-emoji emoji-id='5402594127042847701'>💬</tg-emoji> Գրեք ձեր մոդելը`",
         reply_markup=kb.as_markup(), parse_mode="html"
     )
-    await callback.answer()
+    await safe_answer(callback)
 
-
+# ---------- ЛЕЦКВОРУМ / ВВОД СУММЫ ----------
 @router.callback_query(F.data == "deposit_stars")
 async def deposit_stars(callback: CallbackQuery):
-    await callback.message.edit_text("<tg-emoji emoji-id='5402594127042847701'>💬</tg-emoji>Գրեք աստղերի քանակը։", parse_mode="html")
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="⭐️ Աստղերով", callback_data="dep_method_stars", style="success"),
+        InlineKeyboardButton(text="💳 Քարտով", callback_data="dep_method_card", style="primary")
+    )
+    kb.row(
+        InlineKeyboardButton(text="📲 Telcell", callback_data="dep_method_telcell", style="primary")
+    )
+    kb.row(
+        InlineKeyboardButton(text="Հետ", callback_data="check_balance", style="primary", icon_custom_emoji_id=nazad)
+    )
+    await callback.message.edit_text(
+        "<tg-emoji emoji-id='5224257782013769471'>💰</tg-emoji> Ընտրեք լիցքավորման եղանակը՝",
+        reply_markup=kb.as_markup(),
+        parse_mode="html"
+    )
+    await safe_answer(callback)
+
+@router.callback_query(F.data == "dep_method_stars")
+async def dep_method_stars(callback: CallbackQuery):
+    await callback.message.edit_text("<tg-emoji emoji-id='5402594127042847701'>💬</tg-emoji> Գրեք աստղերի քանակը։", parse_mode="html")
     user_states[callback.from_user.id] = "await_amount"
-    await callback.answer()
+    await safe_answer(callback)
 
+@router.callback_query(F.data.in_({"dep_method_card", "dep_method_telcell"}))
+async def dep_method_amd(callback: CallbackQuery):
+    method = "card" if callback.data == "dep_method_card" else "telcell"
+    method_label = "Քարտ" if method == "card" else "Telcell"
+    user_receipt_ctx[callback.from_user.id] = {"mode": "deposit", "method": method}
+    user_states[callback.from_user.id] = "await_amd_deposit_amount"
+    await callback.message.edit_text(
+        f"💳 Լիցքավորում՝ <b>{method_label}</b>\n\nԳրեք փոխանցվող գումարը դրամով (օրինակ՝ 1000)։",
+        parse_mode="html"
+    )
+    await safe_answer(callback)
 
-# ---------- ВВОД МОДЕЛИ ИЛИ СУММЫ ----------
-@router.message(F.text)
-async def universal_input(message: Message):
-    state = user_states.get(message.from_user.id)
-    if not state:
+# ---------- ПРЯМАЯ ОПЛАТА НАСТРОЙКИ ЧЕРЕЗ TELCELL / КАРТУ ----------
+@router.callback_query(F.data == "pay_direct_menu")
+async def pay_direct_menu(callback: CallbackQuery):
+    pending = user_pending_cfg.get(callback.from_user.id)
+    if not pending:
+        await safe_answer(callback, "❗ Նախ ընտրեք մոդելը։", show_alert=True)
         return
+
+    status_level = pending.get("status_level", "Թույլ")
+    amd_price = AMD_PRICES.get(status_level, 1000)
+
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="💳 Վճարել Քարտով", callback_data="direct_pay_card", style="success"),
+        InlineKeyboardButton(text="📲 Վճարել Telcell-ով", callback_data="direct_pay_telcell", style="success")
+    )
+    kb.row(InlineKeyboardButton(text="Հետ", callback_data="buy_service", style="primary", icon_custom_emoji_id=nazad))
+
+    await callback.message.edit_text(
+        f"📱 Մոդել՝ <b>{pending['service_name']}</b>\n"
+        f"⚙️ Մակարդակ՝ <b>{status_level}</b>\n"
+        f"💵 Գումար՝ <b>{amd_price} դրամ</b>\n\n"
+        f"Ընտրեք վճարման եղանակը՝",
+        reply_markup=kb.as_markup(),
+        parse_mode="html"
+    )
+    await safe_answer(callback)
+
+@router.callback_query(F.data.in_({"direct_pay_card", "direct_pay_telcell"}))
+async def direct_pay_details(callback: CallbackQuery):
+    pending = user_pending_cfg.get(callback.from_user.id)
+    if not pending:
+        await safe_answer(callback, "❗ Նախ ընտրեք մոդելը։", show_alert=True)
+        return
+
+    method = "card" if callback.data == "direct_pay_card" else "telcell"
+    method_label = "Քարտ" if method == "card" else "Telcell"
+    status_level = pending.get("status_level", "Թույլ")
+    amd_price = AMD_PRICES.get(status_level, 1000)
+    details_text = PAYMENT_DETAILS[method]
+
+    user_receipt_ctx[callback.from_user.id] = {
+        "mode": "direct",
+        "method": method,
+        "amount_amd": amd_price,
+        "service_name": pending["service_name"],
+        "status_level": status_level
+    }
+    user_states[callback.from_user.id] = "await_receipt_photo"
+
+    await callback.message.edit_text(
+        f"💳 <b>{method_label} փոխանցում</b>\n\n"
+        f"{details_text}\n"
+        f"Գումար՝ <b>{amd_price} դրամ</b>\n"
+        f"Ծառայություն՝ <b>{pending['service_name']} ({status_level})</b>\n\n"
+        f"📸 Փոխանցելուց հետո ուղարկեք վճարման <b>չեկի նկարը (սքրինշոթը)</b> այստեղ։",
+        parse_mode="html"
+    )
+    await safe_answer(callback)
+
+# ---------- ВВОД МОДЕЛИ, СУММЫ И ЧЕКА ----------
+@router.message(F.photo)
+async def handle_receipt_photo(message: Message):
+    state = user_states.get(message.from_user.id)
+    ctx = user_receipt_ctx.get(message.from_user.id)
+
+    if state != "await_receipt_photo" or not ctx:
+        return
+
+    photo = message.photo[-1]
+    receipt_id = f"rcp_{message.from_user.id}_{int(datetime.now().timestamp())}_{random.randint(100, 999)}"
+    pending_receipts[receipt_id] = {
+        "user_id": message.from_user.id,
+        "username": message.from_user.username,
+        "full_name": message.from_user.full_name,
+        **ctx
+    }
+    user_states.pop(message.from_user.id, None)
+    user_receipt_ctx.pop(message.from_user.id, None)
+
+    method_label = "Քարտ" if ctx["method"] == "card" else "Telcell"
+    mode_label = "Բալանսի լիցքավորում" if ctx["mode"] == "deposit" else f"Նաստր՝ {ctx['service_name']} ({ctx['status_level']})"
+    user_tag = f"@{message.from_user.username}" if message.from_user.username else f"ID {message.from_user.id}"
+
+    admin_kb = InlineKeyboardBuilder()
+    admin_kb.row(
+        InlineKeyboardButton(text="✅ Հաստատել", callback_data=f"rcp_ok:{receipt_id}", style="success"),
+        InlineKeyboardButton(text="❌ Մերժել", callback_data=f"rcp_no:{receipt_id}", style="danger")
+    )
+
+    caption = (
+        f"🔔 <b>Նոր վճարման չեկ!</b>\n"
+        f"👤 Օգտատեր՝ {message.from_user.full_name} ({user_tag}, ID: <code>{message.from_user.id}</code>)\n"
+        f"💳 Եղանակ՝ <b>{method_label}</b>\n"
+        f"💵 Գումար՝ <b>{ctx['amount_amd']} դրամ</b>\n"
+        f"📌 Նպատակ՝ <b>{mode_label}</b>"
+    )
+
+    for admin_id in ADMIN_ID:
+        try:
+            await bot.send_photo(
+                chat_id=admin_id,
+                photo=photo.file_id,
+                caption=caption,
+                reply_markup=admin_kb.as_markup(),
+                parse_mode="html",
+                disable_notification=False
+            )
+        except Exception as e:
+            logging.warning(f"Failed to send receipt to admin {admin_id}: {e}")
+
+    await message.answer("✅ Չեկը ուղարկվեց ադմինին։ Հաստատելուն պես բոտը կտրամադրի ծառայությունը կամ կլիցքավորի բալանսը։")
+
+@router.message()
+async def universal_input(message: Message):
+    if not message.text:
+        return
+
+    state = user_states.get(message.from_user.id)
 
     if state == "await_model":
         brand = user_brands.get(message.from_user.id)
         if not brand:
             return
-        model_input = message.text.strip()
-        model = next(
-            (item for item in MODELS[brand] if item.casefold() == model_input.casefold()),
-            None
-        )
-        if model is None:
-            await message.answer(
-                f"❗ Այդ մոդելը չկա {brand}-ի ցանկում։ Գրեք մոդելի ամբողջական անունը։"
-            )
-            return
+        model = message.text.strip()
         service_name = f"{brand} {model}"
-
-        kb = InlineKeyboardBuilder()
-        kb.row(
-            InlineKeyboardButton(text="Ստուգել բալանս", callback_data="check_balance", style="danger", icon_custom_emoji_id=prov),
-            InlineKeyboardButton(text="Գնել", callback_data=f"buyid_{service_name}", style="success", icon_custom_emoji_id=buy)
-        )
-        kb.row(InlineKeyboardButton(text="Նաստր: Թույլ", callback_data=f"status_{service_name}", style="danger", icon_custom_emoji_id=nastr))
-        kb.row(InlineKeyboardButton(text="Հետ", callback_data="buy_service", style="primary", icon_custom_emoji_id=nazad))
+        user_pending_cfg[message.from_user.id] = {
+            "service_name": service_name,
+            "status_level": "Թույլ"
+        }
+        user_states.pop(message.from_user.id, None)
 
         await message.answer(
             f"Սեղմեք «Գնել», որպեսզի գնել «{service_name}»-ի նաստրը։",
-            reply_markup=kb.as_markup()
+            reply_markup=build_model_confirm_kb("Թույլ")
         )
-        user_states.pop(message.from_user.id, None)
 
     elif state == "await_amount":
         try:
@@ -713,174 +952,238 @@ async def universal_input(message: Message):
             return
 
         user_deposits[message.from_user.id] = {"step": "confirm", "amount": amount}
+        user_states.pop(message.from_user.id, None)
+
         kb = InlineKeyboardBuilder()
         kb.row(
             InlineKeyboardButton(text="Հաստատել", callback_data="confirm_deposit", style="success", icon_custom_emoji_id=hast),
             InlineKeyboardButton(text="Չեղարկել", callback_data="main_menu", style="primary", icon_custom_emoji_id=chex)
         )
         await message.answer(
-            f"Դուք ցանկանում եք լիցքավորել {amount} "
-            f"<tg-emoji emoji-id='{star_emoji}'>⭐️</tg-emoji>?",
+            f"Դուք ցանկանում եք լիցքավորել {amount} <tg-emoji emoji-id='5954135079662916434'>⭐️</tg-emoji>?",
             reply_markup=kb.as_markup(),
-            parse_mode="HTML"
+            parse_mode="html"
         )
-        user_states.pop(message.from_user.id, None)
 
+    elif state == "await_amd_deposit_amount":
+        try:
+            amount_amd = int(message.text.strip())
+            if amount_amd <= 0:
+                raise ValueError
+        except Exception:
+            await message.answer("❗ Գրեք գումարը դրամով (դրական թիվ, օրինակ՝ 1000)։")
+            return
 
-@router.callback_query(F.data.startswith("buyid_"))
+        ctx = user_receipt_ctx.get(message.from_user.id)
+        if not ctx:
+            return
+        ctx["amount_amd"] = amount_amd
+        method_label = "Քարտ" if ctx["method"] == "card" else "Telcell"
+        details_text = PAYMENT_DETAILS[ctx["method"]]
+        user_states[message.from_user.id] = "await_receipt_photo"
+
+        await message.answer(
+            f"💳 <b>{method_label} փոխանցում</b>\n\n"
+            f"{details_text}\n"
+            f"Գումար՝ <b>{amount_amd} դրամ</b>\n\n"
+            f"📸 Փոխանցելուց հետո ուղարկեք վճարման <b>չեկի նկարը (սքրինշոթը)</b> այստեղ։",
+            parse_mode="html"
+        )
+
+# ---------- АДМИН ПОДТВЕРЖДАЕТ / ОТКЛОНЯЕТ ЧЕК ----------
+@router.callback_query(F.data.startswith("rcp_ok:"))
+async def approve_receipt_cb(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_ID:
+        await safe_answer(callback, "⛔️ Չկա իրավունք։", show_alert=True)
+        return
+
+    receipt_id = callback.data.split(":", 1)[1]
+    rec = pending_receipts.pop(receipt_id, None)
+    if not rec:
+        await safe_answer(callback, "❗ Չեկն արդեն մշակվել է կամ հնացել։", show_alert=True)
+        return
+
+    target_user_id = rec["user_id"]
+    method = rec["method"]
+    method_label = "Քարտ" if method == "card" else "Telcell"
+    amount_amd = rec["amount_amd"]
+    clean_username = rec["username"].lower() if rec.get("username") else None
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, username, balance, card_balance, telcell_balance) VALUES (?, ?, 0, 0, 0)",
+            (target_user_id, clean_username)
+        )
+
+        if rec["mode"] == "deposit":
+            stars_to_add = amount_amd // STAR_RATE_AMD
+            if method == "card":
+                await db.execute(
+                    "UPDATE users SET card_balance = COALESCE(card_balance, 0) + ?, balance = balance + ? WHERE user_id = ?",
+                    (amount_amd, stars_to_add, target_user_id)
+                )
+            else:
+                await db.execute(
+                    "UPDATE users SET telcell_balance = COALESCE(telcell_balance, 0) + ?, balance = balance + ? WHERE user_id = ?",
+                    (amount_amd, stars_to_add, target_user_id)
+                )
+
+            await db.execute(
+                "INSERT INTO balance_history (user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
+                (target_user_id, f"Լիցքավորում ({method_label})", amount_amd, f"{amount_amd} դրամ", datetime.now().isoformat())
+            )
+            await db.commit()
+
+            try:
+                await bot.send_message(
+                    chat_id=target_user_id,
+                    text=(
+                        f"✅ Ձեր <b>{method_label}</b> փոխանցումը (<b>{amount_amd} դրամ</b>) հաստատվեց։\n"
+                        f"Բալանսին ավելացավ՝ <b>{amount_amd} դրամ</b> ({method_label}) և <b>+{stars_to_add} ⭐️</b>"
+                    ),
+                    parse_mode="html"
+                )
+            except Exception as e:
+                logging.warning(f"Failed to notify user {target_user_id}: {e}")
+
+        elif rec["mode"] == "direct":
+            service_name = rec["service_name"]
+            status_level = rec["status_level"]
+            if method == "card":
+                await db.execute(
+                    "UPDATE users SET card_balance = COALESCE(card_balance, 0) + ? WHERE user_id = ?",
+                    (amount_amd, target_user_id)
+                )
+            else:
+                await db.execute(
+                    "UPDATE users SET telcell_balance = COALESCE(telcell_balance, 0) + ? WHERE user_id = ?",
+                    (amount_amd, target_user_id)
+                )
+
+            await db.execute(
+                "INSERT INTO balance_history (user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
+                (target_user_id, f"Վճարում ({method_label})", amount_amd, f"{service_name} ({status_level})", datetime.now().isoformat())
+            )
+            await db.execute(
+                "INSERT INTO purchases (user_id, service_name, stars_spent, status, service_status, created_at) VALUES (?,?,?,?,?,?)",
+                (target_user_id, service_name, 0, f"Հաջողված ({method_label})", status_level, datetime.now().isoformat())
+            )
+            await db.commit()
+
+            cfg_msg = generate_config_text(
+                service_name=service_name,
+                status_level=status_level,
+                footer_note=f"✅ Վճարումը ({method_label}՝ {amount_amd} դրամ) հաստատվեց։ Ահա ձեր նաստրոյկան։"
+            )
+            try:
+                await bot.send_message(chat_id=target_user_id, text=cfg_msg, parse_mode="html")
+            except Exception as e:
+                logging.warning(f"Failed to send config to user {target_user_id}: {e}")
+
+    try:
+        new_caption = (callback.message.caption or "") + f"\n\n✅ <b>ՀԱՍՏԱՏՎԱԾ Է</b> (ադմին ID: {callback.from_user.id})"
+        await callback.message.edit_caption(caption=new_caption, parse_mode="html")
+    except Exception:
+        pass
+    await safe_answer(callback, "✅ Հաստատվեց")
+
+@router.callback_query(F.data.startswith("rcp_no:"))
+async def reject_receipt_cb(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_ID:
+        await safe_answer(callback, "⛔️ Չկա իրավունք։", show_alert=True)
+        return
+
+    receipt_id = callback.data.split(":", 1)[1]
+    rec = pending_receipts.pop(receipt_id, None)
+    if not rec:
+        await safe_answer(callback, "❗ Չեկն արդեն մշակվել է կամ հնացել։", show_alert=True)
+        return
+
+    try:
+        await bot.send_message(
+            chat_id=rec["user_id"],
+            text="❌ Ձեր ուղարկած վճարման չեկը մերժվեց։ Եթե վճարել եք, կապ հաստատեք ադմինի հետ կամ նորից ուղարկեք հստակ չեկը։"
+        )
+    except Exception:
+        pass
+
+    try:
+        new_caption = (callback.message.caption or "") + f"\n\n❌ <b>ՄԵՐԺՎԱԾ Է</b> (ադմին ID: {callback.from_user.id})"
+        await callback.message.edit_caption(caption=new_caption, parse_mode="html")
+    except Exception:
+        pass
+    await safe_answer(callback, "❌ Մերժվեց")
+
+@router.callback_query(F.data == "buy_cfg")
 async def buy_service_action(callback: CallbackQuery):
-    service_name = callback.data.replace("buyid_", "")
+    pending = user_pending_cfg.get(callback.from_user.id)
+    if not pending:
+        await safe_answer(callback, "❗ Նախ ընտրեք մոդելը։", show_alert=True)
+        return
 
-    kb = callback.message.reply_markup.inline_keyboard
-    current_status = "Թույլ"
-    for row in kb:
-        for btn in row:
-            if btn.callback_data == f"status_{service_name}":
-                if "Թույլ" in btn.text:
-                    current_status = "Թույլ"
-                elif "Միջին" in btn.text:
-                    current_status = "Միջին"
-                elif "VIP" in btn.text:
-                    current_status = "VIP"
+    service_name = pending["service_name"]
+    current_status = pending.get("status_level", "Թույլ")
 
     result = await try_purchase_service(callback.from_user.id, service_name, current_status)
 
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="Հետ", callback_data="buy_service", style="primary", icon_custom_emoji_id=nazad))
 
-    abzor = random.randint(100, 200)
-    kolim = random.randint(100, 200)
-    x2 = random.randint(100, 200)
-    x4 = random.randint(100, 200)
-    sniper = random.randint(100, 200)
-    achq = random.randint(100, 200)
-    knopka = random.randint(37, 62)
-    dpi = random.randint(400, 720) if "iPhone" not in service_name else None
-
-    config_text = (
-        f"<tg-emoji emoji-id='5276323870951886980'>📱</tg-emoji> {service_name}\n"
-        f"Նաստր: {result.get('status_level', 'Թույլ')}\n\n"
-        f"Обзор: {abzor}\n"
-        f"Коллиматор: {kolim}\n"
-        f"2x Прицел: {x2}\n"
-        f"4x Прицел: {x4}\n"
-        f"Снайперский Прицел: {sniper}\n"
-        f"Свободный Обзор: {achq}\n\n"
-        f"Кнопка: {knopka}\n"
-        f"DPI: {dpi if dpi else 'iPhone (չկա dpi)'}"
-    )
-
     if result["status"] == "success":
-        config_text += f"\n\n✅ «{service_name}» ({result['status_level']}) հաջողությամբ գնված է!"
+        config_text = generate_config_text(
+            service_name=service_name,
+            status_level=result["status_level"],
+            footer_note=f"✅ «{service_name}» ({result['status_level']}) հաջողությամբ գնված է!"
+        )
     elif result["status"] == "pending":
         config_text = f"\n\n❗️ Անբավարար աստղեր` {result['needed']} (պահանջվում է {result['status_level']} գին)"
     else:
-        config_text = f"\n\n⚠️ Խնդիր` {result.get('msg', '')}"
+        config_text = f"\n\n⚠️ Խնդիր` {result.get('msg', 'Անհայտ սխալ')}"
 
     await callback.message.edit_text(config_text, reply_markup=kb.as_markup(), parse_mode="html")
-
+    await safe_answer(callback)
 
 @router.callback_query(F.data == "confirm_deposit")
 async def confirm_deposit(callback: CallbackQuery):
     amount = user_deposits.get(callback.from_user.id, {}).get("amount")
     if not amount:
-        await callback.answer("❗ Խնդիր:")
+        await safe_answer(callback, "❗ Խնդիր:")
         return
 
-    payload = f"deposit-stars:{callback.from_user.id}:{amount}"
     prices = [LabeledPrice(label="Լիցքավորել բալանսը", amount=amount)]
-    await callback.bot.send_invoice(
+    await bot.send_invoice(
         chat_id=callback.from_user.id,
         title="Լիցքավորում",
         description=f"Լիցքավորել {amount} ⭐️",
-        payload=payload,
+        payload="deposit-stars",
         provider_token="",
         currency="XTR",
         prices=prices
     )
-    await callback.answer()
-
+    await safe_answer(callback)
 
 @router.pre_checkout_query()
-async def process_pre_checkout_query(query: PreCheckoutQuery):
-    try:
-        prefix, user_id, amount = query.invoice_payload.split(":")
-        valid = (
-            prefix == "deposit-stars"
-            and int(user_id) == query.from_user.id
-            and int(amount) == query.total_amount
-            and query.currency == "XTR"
-        )
-    except (ValueError, AttributeError):
-        valid = False
-
-    await query.answer(
-        ok=valid,
-        error_message=None if valid else "Վճարման տվյալները սխալ են։ Խնդրում ենք նորից փորձել։"
-    )
-
+async def pre_checkout_handler(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
 
 @router.message(F.successful_payment)
 async def process_invoice_payment(message: Message):
     user_id = message.from_user.id
-    payment = message.successful_payment
-    try:
-        prefix, invoice_user_id, invoice_amount = payment.invoice_payload.split(":")
-        stars = int(invoice_amount)
-        valid = (
-            prefix == "deposit-stars"
-            and int(invoice_user_id) == user_id
-            and stars == payment.total_amount
-            and payment.currency == "XTR"
-        )
-    except (ValueError, AttributeError):
-        valid = False
-
-    if not valid:
-        logging.error(
-            "Received a successful payment with an invalid invoice payload for user %s",
-            user_id
-        )
-        await message.answer("❗ Վճարումը չհաջողվեց ստուգել։ Կապ հաստատեք աջակցության հետ։")
-        return
+    stars = message.successful_payment.total_amount
 
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("BEGIN IMMEDIATE")
-        result = await db.execute(
-            "INSERT OR IGNORE INTO processed_payments "
-            "(payment_charge_id, user_id, stars, created_at) VALUES (?, ?, ?, ?)",
-            (
-                payment.telegram_payment_charge_id,
-                user_id,
-                stars,
-                datetime.now().isoformat()
-            )
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, username, balance, card_balance, telcell_balance) VALUES (?, ?, 0, 0, 0)",
+            (user_id, message.from_user.username.lower() if message.from_user.username else None)
         )
-        if result.rowcount == 1:
-            await db.execute(
-                "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
-                (user_id, message.from_user.username)
-            )
-            await db.execute(
-                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                (stars, user_id)
-            )
-            await db.execute(
-                "INSERT INTO balance_history "
-                "(user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
-                (user_id, "Invoice XTR", stars, f"{stars} ⭐️", datetime.now().isoformat())
-            )
+        await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (stars, user_id))
+        await db.execute(
+            "INSERT INTO balance_history (user_id, tx_type, amount, partner_desc, created_at) VALUES (?,?,?,?,?)",
+            (user_id, "Invoice XTR", stars, f"{stars} ⭐️", datetime.now().isoformat())
+        )
         await db.commit()
 
-    if result.rowcount == 1:
-        await message.answer(
-            f"✅ Լիցքավորումը հաջողվեց! Ձեր բալանսը ավելացավ "
-            f"{stars} <tg-emoji emoji-id='{star_emoji}'>⭐️</tg-emoji>",
-            parse_mode="HTML"
-        )
-    else:
-        await message.answer("✅ Այս վճարումն արդեն հաշվառված է։")
-
+    await message.answer(f"✅ Լիցքավորումը հաջողվեց! Ձեր բալանսը ավելացավ {stars} ⭐️")
 
 # ---------- НАЗАД В ГЛАВНОЕ МЕНЮ ----------
 @router.callback_query(F.data == "main_menu")
@@ -890,4 +1193,13 @@ async def back_to_main(callback: CallbackQuery):
         reply_markup=main_menu_kb(),
         parse_mode="html"
     )
-    await callback.answer()
+    await safe_answer(callback)
+
+# ---------- ЗАПУСК ----------
+async def main():
+    await init_db()
+    await add_all_services()
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
