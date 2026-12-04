@@ -10,7 +10,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, LabeledPrice
 
 # ---------- КОНФИГ ----------
-API_TOKEN = "8226041722:AAEzmEfnLaJWHQ0Tkia72pTBYAaaHMEc6UQ"
+API_TOKEN = "9038149893:AAHIVloTXvisBXr_GD_61pG5BRHwLZGyPW8"
 ADMIN_ID = [8950790565, 7774684451, 8198455481]
 GIFT_OWNER_ID = 7774684451
 DB_PATH = "botdonate10.db"
